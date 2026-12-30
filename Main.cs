@@ -1,10 +1,13 @@
 ﻿using System;
+using System.Collections;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
 using BepInEx;
 using BepInEx.Unity.IL2CPP;
+using BepInEx.Unity.IL2CPP.Utils.Collections;
 using ExitGames.Client.Photon;
 using HarmonyLib;
 using Photon.Pun;
@@ -12,10 +15,11 @@ using Photon.Realtime;
 using UnityEngine;
 using UnityEngine.InputSystem;
 using UnityEngine.InputSystem.Controls;
+using UnityEngine.Networking;
 
-namespace SupermarketChatMod
+namespace SupermarketSSCoopChatMod
 {
-    [BepInPlugin("com.custom.smschat", "SMS Multiplayer Chat", "2.0.0")]
+    [BepInPlugin("com.sarkrista.sscoopchat", "SS Coop Chat", "1.0.1")]
     public class ChatPlugin : BasePlugin
     {
         public static ChatPlugin Instance;
@@ -27,7 +31,7 @@ namespace SupermarketChatMod
             Harmony.CreateAndPatchAll(typeof(KeyboardBlockPatch));
             Harmony.CreateAndPatchAll(typeof(LegacyInputBlockPatch));
             AddComponent<ChatBehaviour>();
-            Log.LogInfo("[ChatMod] v2.0.0 Loaded!");
+            Log.LogInfo("[SSCoopChatMod] v1.0.1 Loaded!");
         }
     }
 
@@ -124,6 +128,8 @@ namespace SupermarketChatMod
         }
 
         public const byte ChatEventCode = 155;
+        public const byte AudioEventCode = 156;
+
         public static ChatBehaviour Instance { get; private set; }
         public static bool IsChatOpen { get; private set; }
         public static bool IsReadingForChat { get; private set; }
@@ -133,7 +139,13 @@ namespace SupermarketChatMod
         private bool _hasSavedPosition;
         private int _fontSize = 15;
         private bool _manualFontSize;
+        private Key _openChatKey = Key.F7;
         private string _configPath;
+
+        private AudioSource _audioSource;
+        private Coroutine _audioCoroutine;
+        private UnityWebRequest _activeAudioReq;
+        private float _audioVolume = 0.5f;
 
         private static readonly Color BgColor = new Color(0.05f, 0.09f, 0.17f, 0.72f);
         private static readonly Color HeaderBgColor = new Color(0.08f, 0.14f, 0.26f, 0.80f);
@@ -260,6 +272,17 @@ namespace SupermarketChatMod
                 _windowRect = new Rect(20f, Screen.height - 320f, Mathf.Max(520f, Screen.width * 0.28f), 300f);
             }
             EnsureTexture();
+            InitAudioSource();
+        }
+
+        private void InitAudioSource()
+        {
+            var audioObj = new GameObject("SMS_ChatGlobalAudio");
+            DontDestroyOnLoad(audioObj);
+            _audioSource = audioObj.AddComponent<AudioSource>();
+            _audioSource.spatialBlend = 0f;
+            _audioSource.playOnAwake = false;
+            _audioSource.volume = _audioVolume;
         }
 
         private void WarmupSystems()
@@ -267,18 +290,8 @@ namespace SupermarketChatMod
             if (_warmedUp)
                 return;
             _warmedUp = true;
-
-            try
-            {
-                var _ = InputSystem.ListEnabledActions();
-            }
-            catch { }
-
-            try
-            {
-                TranslateVkToUnicode(0x41);
-            }
-            catch { }
+            try { var _ = InputSystem.ListEnabledActions(); } catch { }
+            try { TranslateVkToUnicode(0x41); } catch { }
         }
 
         private void LoadSettings()
@@ -286,8 +299,12 @@ namespace SupermarketChatMod
             try
             {
                 if (!File.Exists(_configPath))
+                {
+                    SaveSettings();
                     return;
+                }
 
+                bool hasKeySetting = false;
                 foreach (string rawLine in File.ReadAllLines(_configPath))
                 {
                     string[] kv = rawLine.Split('=');
@@ -297,13 +314,41 @@ namespace SupermarketChatMod
                     string k = kv[0].Trim();
                     string v = kv[1].Trim();
 
-                    if (k == "X" && float.TryParse(v, out float x)) { _windowRect.x = x; _hasSavedPosition = true; }
-                    else if (k == "Y" && float.TryParse(v, out float y)) { _windowRect.y = y; _hasSavedPosition = true; }
-                    else if (k == "W" && float.TryParse(v, out float w)) _windowRect.width = Mathf.Clamp(w, 340f, Screen.width - 20f);
-                    else if (k == "H" && float.TryParse(v, out float h)) _windowRect.height = Mathf.Clamp(h, 160f, Screen.height - 20f);
-                    else if (k == "FontSize" && int.TryParse(v, out int fs)) { _fontSize = Mathf.Clamp(fs, 10, 30); }
-                    else if (k == "ManualFont" && bool.TryParse(v, out bool mf)) { _manualFontSize = mf; }
+                    if (k == "X" && float.TryParse(v, out float x))
+                    {
+                        _windowRect.x = x;
+                        _hasSavedPosition = true;
+                    }
+                    else if (k == "Y" && float.TryParse(v, out float y))
+                    {
+                        _windowRect.y = y;
+                        _hasSavedPosition = true;
+                    }
+                    else if (k == "W" && float.TryParse(v, out float w))
+                        _windowRect.width = Mathf.Clamp(w, 340f, Screen.width - 20f);
+                    else if (k == "H" && float.TryParse(v, out float h))
+                        _windowRect.height = Mathf.Clamp(h, 160f, Screen.height - 20f);
+                    else if (k == "FontSize" && int.TryParse(v, out int fs))
+                    {
+                        _fontSize = Mathf.Clamp(fs, 10, 30);
+                    }
+                    else if (k == "ManualFont" && bool.TryParse(v, out bool mf))
+                    {
+                        _manualFontSize = mf;
+                    }
+                    else if (k == "OpenKey" && TryParseKey(v, out Key parsedKey))
+                    {
+                        _openChatKey = parsedKey;
+                        hasKeySetting = true;
+                    }
+                    else if (k == "Volume" && float.TryParse(v, out float vol))
+                    {
+                        _audioVolume = Mathf.Clamp01(vol);
+                    }
                 }
+
+                if (!hasKeySetting)
+                    SaveSettings();
 
                 ClampWindowToScreen();
             }
@@ -321,11 +366,48 @@ namespace SupermarketChatMod
                     $"W={Mathf.RoundToInt(_windowRect.width)}",
                     $"H={Mathf.RoundToInt(_windowRect.height)}",
                     $"FontSize={_fontSize}",
-                    $"ManualFont={_manualFontSize}"
+                    $"ManualFont={_manualFontSize}",
+                    $"OpenKey={_openChatKey}",
+                    $"Volume={_audioVolume:F2}"
                 };
                 File.WriteAllLines(_configPath, lines);
             }
             catch { }
+        }
+
+        private static bool TryParseKey(string value, out Key key)
+        {
+            key = Key.None;
+            if (string.IsNullOrWhiteSpace(value))
+                return false;
+
+            if (Enum.TryParse(value.Trim(), true, out Key parsed) &&
+                parsed != Key.None &&
+                parsed != Key.Escape &&
+                parsed != Key.LeftWindows &&
+                parsed != Key.RightWindows &&
+                parsed != Key.ContextMenu)
+            {
+                key = parsed;
+                return true;
+            }
+
+            return false;
+        }
+
+        private KeyControl GetOpenKeyControl(Keyboard kb)
+        {
+            if (kb == null || _openChatKey == Key.None)
+                return null;
+
+            try
+            {
+                return kb[_openChatKey];
+            }
+            catch
+            {
+                return null;
+            }
         }
 
         private void ClampWindowToScreen()
@@ -348,9 +430,7 @@ namespace SupermarketChatMod
         private void Update()
         {
             if (!_warmedUp && Time.unscaledTime > 2f)
-            {
                 WarmupSystems();
-            }
 
             if (_restoreInputPending)
             {
@@ -364,7 +444,9 @@ namespace SupermarketChatMod
                         bool escDown = curKb.escapeKey != null && curKb.escapeKey.isPressed;
                         bool enterDown = (curKb.enterKey != null && curKb.enterKey.isPressed) ||
                                          (curKb.numpadEnterKey != null && curKb.numpadEnterKey.isPressed);
-                        closeKeysStillDown = escDown || enterDown;
+                        var openCtrl = GetOpenKeyControl(curKb);
+                        bool openKeyDown = openCtrl != null && openCtrl.isPressed;
+                        closeKeysStillDown = escDown || enterDown || openKeyDown;
                     }
                 }
                 finally
@@ -375,9 +457,7 @@ namespace SupermarketChatMod
                 if (!closeKeysStillDown)
                 {
                     if (_restoreDelayFrames > 0)
-                    {
                         _restoreDelayFrames--;
-                    }
                     else
                     {
                         _restoreInputPending = false;
@@ -403,9 +483,11 @@ namespace SupermarketChatMod
             IsReadingForChat = true;
             try
             {
+                var openKeyCtrl = GetOpenKeyControl(kb);
+
                 if (!IsChatOpen)
                 {
-                    if (!_restoreInputPending && (kb.enterKey.wasPressedThisFrame || kb.numpadEnterKey.wasPressedThisFrame))
+                    if (!_restoreInputPending && openKeyCtrl != null && openKeyCtrl.wasPressedThisFrame)
                         OpenChat();
 
                     return;
@@ -443,9 +525,7 @@ namespace SupermarketChatMod
                 bool ctrl = IsCtrlPressed(kb);
                 bool alt = IsAltPressed(kb);
                 if (!ctrl && !alt)
-                {
                     HandleTypedKeysWithRepeat(kb);
-                }
                 else
                 {
                     _heldKeyControl = null;
@@ -491,9 +571,7 @@ namespace SupermarketChatMod
                         _cachedCharController.Move(new Vector3(0f, _fallVelocity * Time.deltaTime, 0f));
                     }
                     else
-                    {
                         _fallVelocity = -2f;
-                    }
                 }
             }
             catch { }
@@ -505,8 +583,7 @@ namespace SupermarketChatMod
             try
             {
                 var enabledActions = InputSystem.ListEnabledActions();
-                int count = enabledActions.Count;
-                for (int i = 0; i < count; i++)
+                for (int i = 0; i < enabledActions.Count; i++)
                 {
                     var map = enabledActions[i]?.actionMap;
                     if (map != null && map.enabled && !_disabledActionMaps.Contains(map))
@@ -525,8 +602,7 @@ namespace SupermarketChatMod
             {
                 try
                 {
-                    if (_disabledActionMaps[i] != null)
-                        _disabledActionMaps[i].Enable();
+                    _disabledActionMaps[i]?.Enable();
                 }
                 catch { }
             }
@@ -541,12 +617,8 @@ namespace SupermarketChatMod
             float scrollY = Mouse.current.scroll.ReadValue().y;
             if (Mathf.Abs(scrollY) > 0.01f)
             {
-                int visibleLinesCount = GetVisibleLineCapacity();
-                int maxOffset = Math.Max(0, _lastRenderedLines.Count - visibleLinesCount);
-                if (scrollY > 0)
-                    _scrollOffset = Math.Min(maxOffset, _scrollOffset + 1);
-                else
-                    _scrollOffset = Math.Max(0, _scrollOffset - 1);
+                int maxOffset = Math.Max(0, _lastRenderedLines.Count - GetVisibleLineCapacity());
+                _scrollOffset = scrollY > 0 ? Math.Min(maxOffset, _scrollOffset + 1) : Math.Max(0, _scrollOffset - 1);
             }
         }
 
@@ -649,9 +721,7 @@ namespace SupermarketChatMod
                     _historyIndex = _sentHistory.Count - 1;
                 }
                 else if (_historyIndex > 0)
-                {
                     _historyIndex--;
-                }
                 SetInputText(_sentHistory[_historyIndex]);
             }
             else if (kb.downArrowKey.wasPressedThisFrame && _historyIndex != -1)
@@ -671,8 +741,7 @@ namespace SupermarketChatMod
 
         private void HandleAltCodes(Keyboard kb)
         {
-            bool altHeld = IsAltPressed(kb);
-            if (altHeld)
+            if (IsAltPressed(kb))
             {
                 _wasAltHeld = true;
                 if (kb.numpad0Key.wasPressedThisFrame) _altCodeBuffer += "0";
@@ -779,9 +848,7 @@ namespace SupermarketChatMod
         private void PerformBackspace()
         {
             if (HasInputSelection())
-            {
                 DeleteInputSelection();
-            }
             else if (_caretPos > 0 && _input.Length > 0)
             {
                 _input = _input.Remove(_caretPos - 1, 1);
@@ -794,7 +861,8 @@ namespace SupermarketChatMod
             ClearHistorySelection();
             if (keepSelection)
             {
-                if (_selAnchor == -1) _selAnchor = _caretPos;
+                if (_selAnchor == -1)
+                    _selAnchor = _caretPos;
             }
             else
             {
@@ -809,35 +877,27 @@ namespace SupermarketChatMod
             }
 
             _caretPos = Mathf.Clamp(_caretPos + delta, 0, _input.Length);
-            if (_selAnchor == _caretPos) _selAnchor = -1;
+            if (_selAnchor == _caretPos)
+                _selAnchor = -1;
         }
 
         private bool HasInputSelection() => _selAnchor != -1 && _selAnchor != _caretPos;
-
-        private void GetInputSelectionRange(out int start, out int end)
-        {
-            start = Math.Min(_selAnchor, _caretPos);
-            end = Math.Max(_selAnchor, _caretPos);
-        }
-
+        private void GetInputSelectionRange(out int start, out int end) { start = Math.Min(_selAnchor, _caretPos); end = Math.Max(_selAnchor, _caretPos); }
         private string GetSelectedInputText()
         {
             if (!HasInputSelection())
                 return "";
-
-            GetInputSelectionRange(out int start, out int end);
-
-            return _input.Substring(start, end - start);
+            GetInputSelectionRange(out int s, out int e);
+            return _input.Substring(s, e - s);
         }
-
         private void DeleteInputSelection()
         {
             if (!HasInputSelection())
                 return;
 
-            GetInputSelectionRange(out int start, out int end);
-            _input = _input.Remove(start, end - start);
-            _caretPos = start;
+            GetInputSelectionRange(out int s, out int e);
+            _input = _input.Remove(s, e - s);
+            _caretPos = s;
             _selAnchor = -1;
         }
 
@@ -857,12 +917,10 @@ namespace SupermarketChatMod
         {
             if (!HasHistorySelection())
                 return "";
-
             string lineText = _lastRenderedLines[_histSelLine].LineText;
-            int start = Mathf.Clamp(Math.Min(_histSelAnchorChar, _histSelCaretChar), 0, lineText.Length);
-            int end = Mathf.Clamp(Math.Max(_histSelAnchorChar, _histSelCaretChar), 0, lineText.Length);
-
-            return lineText.Substring(start, end - start);
+            int s = Mathf.Clamp(Math.Min(_histSelAnchorChar, _histSelCaretChar), 0, lineText.Length);
+            int e = Mathf.Clamp(Math.Max(_histSelAnchorChar, _histSelCaretChar), 0, lineText.Length);
+            return lineText.Substring(s, e - s);
         }
 
         private void InsertTextAtCaret(string text)
@@ -871,22 +929,16 @@ namespace SupermarketChatMod
             if (HasInputSelection())
                 DeleteInputSelection();
 
-            int allowed = 220 - _input.Length;
+            int allowed = 512 - _input.Length;
             if (allowed <= 0)
                 return;
-
             if (text.Length > allowed) text = text.Substring(0, allowed);
 
             _input = _input.Insert(_caretPos, text);
             _caretPos += text.Length;
         }
 
-        private void SetInputText(string text)
-        {
-            _input = text ?? "";
-            _caretPos = _input.Length;
-            _selAnchor = -1;
-        }
+        private void SetInputText(string text) { _input = text ?? ""; _caretPos = _input.Length; _selAnchor = -1; }
 
         private void HandleTypedKeysWithRepeat(Keyboard kb)
         {
@@ -895,11 +947,13 @@ namespace SupermarketChatMod
                 if (kb.spaceKey.isPressed)
                 {
                     _keyRepeatTimer -= Time.unscaledDeltaTime;
+
                     if (_keyRepeatTimer <= 0f)
                     {
                         InsertTextAtCaret(" ");
                         _keyRepeatTimer = 0.035f;
                     }
+
                     return;
                 }
                 _heldIsSpace = false;
@@ -916,9 +970,7 @@ namespace SupermarketChatMod
                     }
                 }
                 else
-                {
                     _heldKeyControl = null;
-                }
             }
 
             if (kb.spaceKey.wasPressedThisFrame)
@@ -927,7 +979,6 @@ namespace SupermarketChatMod
                 _heldIsSpace = true;
                 _heldKeyControl = null;
                 _keyRepeatTimer = 0.42f;
-
                 return;
             }
 
@@ -1000,10 +1051,8 @@ namespace SupermarketChatMod
             if (!string.IsNullOrEmpty(translated))
             {
                 foreach (char c in translated)
-                {
                     if (!char.IsControl(c))
                         InsertTextAtCaret(c.ToString());
-                }
             }
         }
 
@@ -1014,10 +1063,8 @@ namespace SupermarketChatMod
                 IntPtr hwnd = GetForegroundWindow();
                 uint threadId = GetWindowThreadProcessId(hwnd, IntPtr.Zero);
                 IntPtr layout = GetKeyboardLayout(threadId);
-
                 byte[] keyState = new byte[256];
                 GetKeyboardState(keyState);
-
                 if (Keyboard.current != null && IsShiftPressed(Keyboard.current))
                     keyState[0x10] = 0x80;
 
@@ -1053,42 +1100,299 @@ namespace SupermarketChatMod
 
         private void HandleCommand(string cmdText)
         {
-            string[] parts = cmdText.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+            string[] parts = cmdText.Split(' ', 2, StringSplitOptions.RemoveEmptyEntries);
             string cmd = parts[0].ToLowerInvariant();
 
-            if (cmd == "/fontsize")
+            if (cmd == "/playlink")
             {
-                if (parts.Length >= 2 && parts[1].ToLowerInvariant() == "auto")
+                if (parts.Length >= 2)
+                {
+                    string url = parts[1].Trim();
+                    if (!url.StartsWith("http://", StringComparison.OrdinalIgnoreCase) &&
+                        !url.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+                    {
+                        AddSystemMessage("URL must start with http:// or https://");
+                        return;
+                    }
+                    BroadcastAudioCommand("PLAY", url);
+                }
+                else
+                {
+                    AddSystemMessage("Usage: /playlink <url>");
+                }
+            }
+            else if (cmd == "/stopplayback")
+            {
+                BroadcastAudioCommand("STOP", "");
+            }
+            else if (cmd == "/volume")
+            {
+                if (parts.Length >= 2 && int.TryParse(parts[1].Trim(), out int pct))
+                {
+                    _audioVolume = Mathf.Clamp(pct, 0, 100) / 100f;
+                    if (_audioSource != null) _audioSource.volume = _audioVolume;
+                    SaveSettings();
+                    AddSystemMessage($"Audio volume set to {Mathf.RoundToInt(_audioVolume * 100)}%");
+                }
+                else
+                {
+                    AddSystemMessage($"Current volume: {Mathf.RoundToInt(_audioVolume * 100)}%. Usage: /volume <0-100>");
+                }
+            }
+            else if (cmd == "/fontsize")
+            {
+                if (parts.Length >= 2 && parts[1].Trim().ToLowerInvariant() == "auto")
                 {
                     _manualFontSize = false;
                     UpdateAutoScaleFontSize();
                     SaveSettings();
                     AddSystemMessage($"Font size set to auto ({_fontSize}px)");
                 }
-                else if (parts.Length >= 2 && int.TryParse(parts[1], out int size) && size >= 10 && size <= 30)
+                else if (parts.Length >= 2 && int.TryParse(parts[1].Trim(), out int size) && size >= 10 && size <= 30)
                 {
                     _manualFontSize = true;
                     _fontSize = size;
                     SaveSettings();
                     AddSystemMessage($"Font size set to {_fontSize}px");
                 }
-                else
-                {
-                    AddSystemMessage("Usage: /fontsize <10-30 | auto>");
-                }
+                else AddSystemMessage("Usage: /fontsize <10-30 | auto>");
             }
-            else if (cmd == "/reset")
+            else if (cmd == "/chatkey")
+            {
+                if (parts.Length >= 2 && TryParseKey(parts[1].Trim(), out Key newKey))
+                {
+                    _openChatKey = newKey;
+                    SaveSettings();
+                    AddSystemMessage($"Open chat key set to {_openChatKey}");
+                }
+                else AddSystemMessage($"Current key: {_openChatKey}. Usage: /chatkey <F1-F12, T, Y, etc.>");
+            }
+            else if (cmd == "/chatreset")
             {
                 _manualFontSize = false;
                 UpdateAutoScaleFontSize();
+                _openChatKey = Key.F7;
                 _windowRect = new Rect(20f, Screen.height - 320f, Mathf.Max(520f, Screen.width * 0.28f), 300f);
                 SaveSettings();
-                AddSystemMessage("Chat position and size reset to default");
+                AddSystemMessage($"Chat position, size, and key ({_openChatKey}) reset to default");
             }
             else
             {
-                AddSystemMessage($"Unknown command: {cmd} (Available: /fontsize, /reset)");
+                AddSystemMessage("Commands: /playlink <url>, /stopplayback, /volume <0-100>, /chatkey <key>, /fontsize <10-30 | auto>, /chatreset");
             }
+        }
+
+        private void BroadcastAudioCommand(string action, string url)
+        {
+            string sender = !string.IsNullOrEmpty(PhotonNetwork.NickName) ? PhotonNetwork.NickName : "Player";
+            if (action == "PLAY") AddSystemMessage($"{sender} started audio link");
+            else if (action == "STOP") AddSystemMessage($"{sender} stopped audio");
+
+            HandleAudioAction(action, url);
+
+            try
+            {
+                if (PhotonNetwork.InRoom)
+                {
+                    string packet = $"{sender}\n{action}\n{url}";
+                    var options = new RaiseEventOptions { Receivers = ReceiverGroup.Others };
+                    PhotonNetwork.RaiseEvent(AudioEventCode, (Il2CppSystem.String)packet, options, SendOptions.SendReliable);
+                }
+            }
+            catch (Exception ex)
+            {
+                ChatPlugin.Instance.Log.LogError($"[SSCoopChatMod] Audio broadcast failed: {ex}");
+            }
+        }
+
+        private void HandleAudioAction(string action, string url)
+        {
+            if (_audioCoroutine != null)
+            {
+                StopCoroutine(_audioCoroutine);
+                _audioCoroutine = null;
+            }
+            if (_activeAudioReq != null)
+            {
+                try { _activeAudioReq.Abort(); _activeAudioReq.Dispose(); } catch { }
+                _activeAudioReq = null;
+            }
+
+            if (action == "STOP")
+            {
+                if (_audioSource != null) _audioSource.Stop();
+                return;
+            }
+
+            if (action == "PLAY" && !string.IsNullOrEmpty(url))
+            {
+                _audioCoroutine = StartCoroutine(ResolveAndPlayAudio(url).WrapToIl2Cpp());
+            }
+        }
+
+        private IEnumerator ResolveAndPlayAudio(string inputUrl)
+        {
+            string targetUrl = inputUrl;
+            bool isLocalTempFile = false;
+
+            if (IsExtractorPageUrl(inputUrl))
+            {
+                string ytdlpPath = Path.Combine(Paths.PluginPath, "yt-dlp.exe");
+                if (!File.Exists(ytdlpPath))
+                    ytdlpPath = Path.Combine(Paths.GameRootPath, "yt-dlp.exe");
+
+                if (!File.Exists(ytdlpPath))
+                {
+                    AddSystemMessage("YouTube/SC links require yt-dlp.exe in BepInEx\\plugins\\");
+                    yield break;
+                }
+
+                AddSystemMessage("Downloading & converting via yt-dlp...");
+                string tempDir = Path.Combine(Path.GetTempPath(), "SMSChatAudio");
+                Directory.CreateDirectory(tempDir);
+                string tempBase = Path.Combine(tempDir, "track_" + Guid.NewGuid().ToString("N"));
+                string tempOutTemplate = tempBase + ".%(ext)s";
+                string expectedMp3 = tempBase + ".mp3";
+
+                string extractorError = null;
+                bool done = false;
+
+                System.Threading.ThreadPool.QueueUserWorkItem(_ =>
+                {
+                    try
+                    {
+                        var psi = new ProcessStartInfo
+                        {
+                            FileName = ytdlpPath,
+                            Arguments = $"-x --audio-format mp3 --no-playlist -o \"{tempOutTemplate}\" \"{inputUrl}\"",
+                            UseShellExecute = false,
+                            RedirectStandardOutput = true,
+                            RedirectStandardError = true,
+                            CreateNoWindow = true
+                        };
+
+                        using (var proc = Process.Start(psi))
+                        {
+                            string errStr = proc.StandardError.ReadToEnd();
+                            proc.WaitForExit(45000);
+
+                            if (!File.Exists(expectedMp3))
+                            {
+                                extractorError = string.IsNullOrWhiteSpace(errStr)
+                                    ? "Failed to convert audio (check ffmpeg.exe next to yt-dlp.exe)"
+                                    : errStr.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries)[0];
+                            }
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        extractorError = ex.Message;
+                    }
+                    finally { done = true; }
+                });
+
+                while (!done)
+                    yield return null;
+
+                if (!File.Exists(expectedMp3))
+                {
+                    AddSystemMessage($"Stream error: {extractorError}");
+                    yield break;
+                }
+
+                targetUrl = new Uri(expectedMp3).AbsoluteUri;
+                isLocalTempFile = true;
+            }
+
+            AddSystemMessage("Buffering audio...");
+            AudioType audioType = isLocalTempFile ? AudioType.MPEG : GuessAudioType(targetUrl);
+
+            UnityWebRequest req = UnityWebRequestMultimedia.GetAudioClip(targetUrl, audioType);
+            _activeAudioReq = req;
+
+            try
+            {
+                if (!isLocalTempFile)
+                {
+                    req.SetRequestHeader("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36");
+                    req.SetRequestHeader("Accept", "audio/mpeg,audio/ogg,audio/*;q=0.9,*/*;q=0.8");
+                    try
+                    {
+                        var uri = new Uri(targetUrl);
+                        req.SetRequestHeader("Referer", $"{uri.Scheme}://{uri.Host}/");
+                    }
+                    catch { }
+                }
+
+                var handler = req.downloadHandler.TryCast<DownloadHandlerAudioClip>();
+                if (handler != null) handler.streamAudio = true;
+
+                var op = req.SendWebRequest();
+                while (!op.isDone)
+                {
+                    if (handler != null && req.downloadedBytes > 65536 && !_audioSource.isPlaying)
+                    {
+                        AudioClip partialClip = handler.audioClip;
+                        if (partialClip != null && partialClip.loadState == AudioDataLoadState.Loaded)
+                        {
+                            _audioSource.clip = partialClip;
+                            _audioSource.Play();
+                            AddSystemMessage("Playing audio stream...");
+                        }
+                    }
+
+                    yield return null;
+                }
+
+                if (req.result != UnityWebRequest.Result.Success)
+                {
+                    string err = !string.IsNullOrEmpty(req.error) ? req.error : $"HTTP {req.responseCode}";
+                    AddSystemMessage($"Audio download failed: {err}");
+                    yield break;
+                }
+
+                string contentType = isLocalTempFile ? "audio/mpeg" : (req.GetResponseHeader("Content-Type") ?? "");
+                if (contentType.IndexOf("text/html", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    AddSystemMessage("Link returned an HTML page instead of an audio stream.");
+                    yield break;
+                }
+
+                AudioClip clip = DownloadHandlerAudioClip.GetContent(req);
+                if (clip == null || clip.loadState == AudioDataLoadState.Failed)
+                {
+                    AddSystemMessage($"Failed to decode audio (Content-Type: {contentType})");
+                    yield break;
+                }
+
+                if (!_audioSource.isPlaying)
+                {
+                    _audioSource.clip = clip;
+                    _audioSource.Play();
+                    AddSystemMessage("Playing audio!");
+                }
+            }
+            finally
+            {
+                if (_activeAudioReq == req) _activeAudioReq = null;
+                req?.Dispose();
+            }
+        }
+
+        private bool IsExtractorPageUrl(string url)
+        {
+            string lower = url.ToLowerInvariant();
+            return lower.Contains("youtube.com") || lower.Contains("youtu.be/") || lower.Contains("soundcloud.com");
+        }
+
+        private AudioType GuessAudioType(string url)
+        {
+            string lower = url.ToLowerInvariant();
+            if (lower.Contains(".ogg") || lower.Contains("mime=audio%2fogg"))
+                return AudioType.OGGVORBIS;
+            if (lower.Contains(".wav"))
+                return AudioType.WAV;
+            return AudioType.MPEG;
         }
 
         private void OpenChat()
@@ -1122,9 +1426,7 @@ namespace SupermarketChatMod
                 _didDisablePlayerControl = true;
             }
             else
-            {
                 _didDisablePlayerControl = false;
-            }
 
             Cursor.visible = true;
             Cursor.lockState = CursorLockMode.None;
@@ -1163,7 +1465,6 @@ namespace SupermarketChatMod
                 {
                     if (Camera.main != null)
                         _cachedController = Camera.main.GetComponentInParent<PlayerController>();
-
                     if (_cachedController == null)
                     {
                         GameObject playerObj = GameObject.FindWithTag("Player");
@@ -1171,16 +1472,10 @@ namespace SupermarketChatMod
                             _cachedController = playerObj.GetComponent<PlayerController>();
                     }
                 }
-
                 if (_cachedController != null)
-                {
                     _cachedController.EnableController(enabled, true, false);
-                }
             }
-            catch (Exception ex)
-            {
-                ChatPlugin.Instance.Log.LogWarning($"[ChatMod] Control toggle skipped: {ex.Message}");
-            }
+            catch { }
         }
 
         private void SendNetworkMessage(string text)
@@ -1188,7 +1483,6 @@ namespace SupermarketChatMod
             string sender = !string.IsNullOrEmpty(PhotonNetwork.NickName)
                 ? PhotonNetwork.NickName
                 : "Player";
-
             AddMessage(sender, text);
 
             try
@@ -1202,9 +1496,10 @@ namespace SupermarketChatMod
             }
             catch (Exception ex)
             {
-                ChatPlugin.Instance.Log.LogError($"[ChatMod] Send failed: {ex}");
+                ChatPlugin.Instance.Log.LogError($"[SSCoopChatMod] Send failed: {ex}");
             }
         }
+
 
         // Network messages solo test
         // private void SendNetworkMessage(string text)
@@ -1236,18 +1531,38 @@ namespace SupermarketChatMod
 
         private void OnPhotonEvent(EventData photonEvent)
         {
-            if (photonEvent == null || photonEvent.Code != ChatEventCode)
+            if (photonEvent == null)
                 return;
 
-            string packet = photonEvent.CustomData?.ToString();
-            if (!string.IsNullOrEmpty(packet))
+            if (photonEvent.Code == ChatEventCode)
             {
-                int sep = packet.IndexOf('\n');
-                if (sep > 0)
+                string packet = photonEvent.CustomData?.ToString();
+                if (!string.IsNullOrEmpty(packet))
                 {
-                    string sender = packet.Substring(0, sep);
-                    string text = packet.Substring(sep + 1);
-                    AddMessage(sender, text);
+                    int sep = packet.IndexOf('\n');
+                    if (sep > 0)
+                        AddMessage(packet.Substring(0, sep), packet.Substring(sep + 1));
+                }
+            }
+            else if (photonEvent.Code == AudioEventCode)
+            {
+                string packet = photonEvent.CustomData?.ToString();
+                if (!string.IsNullOrEmpty(packet))
+                {
+                    string[] lines = packet.Split(new[] { '\n' }, 3);
+                    if (lines.Length == 3)
+                    {
+                        string sender = lines[0];
+                        string action = lines[1];
+                        string url = lines[2];
+
+                        if (action == "PLAY")
+                            AddSystemMessage($"{sender} started audio link");
+                        else if (action == "STOP")
+                            AddSystemMessage($"{sender} stopped audio");
+
+                        HandleAudioAction(action, url);
+                    }
                 }
             }
         }
@@ -1256,7 +1571,8 @@ namespace SupermarketChatMod
         {
             string time = DateTime.Now.ToString("HH:mm");
             _messages.Add(new ChatEntry { FullText = $"[{time}] {sender}: {text}" });
-            if (_messages.Count > 120) _messages.RemoveAt(0);
+            if (_messages.Count > 120)
+                _messages.RemoveAt(0);
             _scrollOffset = 0;
             _lastMessageTime = Time.time;
         }
@@ -1264,7 +1580,8 @@ namespace SupermarketChatMod
         public void AddSystemMessage(string text)
         {
             _messages.Add(new ChatEntry { FullText = $"* {text}" });
-            if (_messages.Count > 120) _messages.RemoveAt(0);
+            if (_messages.Count > 120)
+                _messages.RemoveAt(0);
             _scrollOffset = 0;
             _lastMessageTime = Time.time;
         }
@@ -1301,7 +1618,7 @@ namespace SupermarketChatMod
 
             if (_tempContent == null)
                 _tempContent = new GUIContent();
-            
+
             _tempContent.text = text;
             try
             {
@@ -1322,8 +1639,8 @@ namespace SupermarketChatMod
             for (int i = 1; i <= text.Length; i++)
             {
                 float w = MeasureTextWidth(text.Substring(0, i));
-                float mid = (prevW + w) * 0.5f;
-                if (localX < mid)
+
+                if (localX < (prevW + w) * 0.5f)
                     return i - 1;
 
                 prevW = w;
@@ -1375,7 +1692,8 @@ namespace SupermarketChatMod
                         fitLen = lastSpace;
 
                     string chunk = full.Substring(pos, fitLen).TrimEnd();
-                    if (chunk.Length == 0) chunk = full.Substring(pos, fitLen);
+                    if (chunk.Length == 0)
+                        chunk = full.Substring(pos, fitLen);
 
                     _lastRenderedLines.Add(new VisualLine
                     {
@@ -1385,7 +1703,8 @@ namespace SupermarketChatMod
                     });
 
                     pos += fitLen;
-                    while (pos < full.Length && full[pos] == ' ') pos++;
+                    while (pos < full.Length && full[pos] == ' ')
+                        pos++;
                     first = false;
                 }
             }
@@ -1437,9 +1756,7 @@ namespace SupermarketChatMod
                 float copyBtnWidth = lineHeight;
 
                 if (IsChatOpen)
-                {
                     HandleWindowDragAndResize();
-                }
 
                 DrawRectColor(_windowRect, BgColor);
                 DrawRectColor(new Rect(_windowRect.x, _windowRect.y, _windowRect.width, 1f), BorderColor);
@@ -1455,16 +1772,12 @@ namespace SupermarketChatMod
                     GUI.skin.label.normal.textColor = MutedTextColor;
                     int prevSize = GUI.skin.label.fontSize;
                     GUI.skin.label.fontSize = Math.Max(11, _fontSize - 3);
-                    GUI.Label(new Rect(headerRect.x + 8f, headerRect.y + 2f, 220f, headerHeight), "⋮⋮ Room Chat");
+                    GUI.Label(new Rect(headerRect.x + 8f, headerRect.y + 2f, 240f, headerHeight), $"⋮⋮ Room Chat [{_openChatKey}]");
 
                     if (_scrollOffset > 0)
-                    {
                         GUI.Label(new Rect(headerRect.x + headerRect.width - 130f, headerRect.y + 2f, 125f, headerHeight), $"↑ Scroll: {_scrollOffset}");
-                    }
                     else if (Time.time - _copyToastTime < 2f && !string.IsNullOrEmpty(_copyToast))
-                    {
                         GUI.Label(new Rect(headerRect.x + headerRect.width - 145f, headerRect.y + 2f, 140f, headerHeight), _copyToast);
-                    }
 
                     GUI.skin.label.fontSize = prevSize;
                     GUI.skin.label.normal.textColor = TextColor;
@@ -1479,7 +1792,6 @@ namespace SupermarketChatMod
 
                 int endIndex = Math.Max(0, totalLines - _scrollOffset);
                 int startIndex = Math.Max(0, endIndex - visibleCapacity);
-
                 float currentY = _windowRect.y + headerHeight + 6f;
 
                 for (int i = startIndex; i < endIndex; i++)
@@ -1507,7 +1819,8 @@ namespace SupermarketChatMod
                         else if (_isDraggingHistSel && Event.current.type == EventType.MouseUp)
                         {
                             _isDraggingHistSel = false;
-                            if (_histSelAnchorChar == _histSelCaretChar) ClearHistorySelection();
+                            if (_histSelAnchorChar == _histSelCaretChar)
+                                ClearHistorySelection();
                         }
 
                         if (_histSelLine == i && HasHistorySelection())
@@ -1548,6 +1861,7 @@ namespace SupermarketChatMod
                     float emojiY = _windowRect.y + _windowRect.height - padding - inputBoxHeight - emojiBarHeight - 4f;
                     float emojiX = _windowRect.x + padding;
                     float emojiBtnW = lineHeight + 6f;
+
                     foreach (string sym in QuickSymbols)
                     {
                         if (emojiX + emojiBtnW > _windowRect.x + _windowRect.width - 28f)
@@ -1573,13 +1887,13 @@ namespace SupermarketChatMod
 
                     string prefix = "> ";
                     float textStartX = inputRect.x + 8f;
-                    float prefixWidth = MeasureTextWidth(prefix);
-                    float contentStartX = textStartX + prefixWidth;
+                    float contentStartX = textStartX + MeasureTextWidth(prefix);
 
                     if (Event.current.type == EventType.MouseDown && Event.current.button == 0 && inputRect.Contains(Event.current.mousePosition))
                     {
                         ClearHistorySelection();
-                        int clickedIdx = GetCharIndexAtX(_input, Event.current.mousePosition.x - contentStartX);
+                        float localClickX = Event.current.mousePosition.x - contentStartX;
+                        int clickedIdx = GetCharIndexAtX(_input, localClickX);
                         if (Keyboard.current != null && IsShiftPressed(Keyboard.current))
                         {
                             if (_selAnchor == -1) _selAnchor = _caretPos;
@@ -1594,7 +1908,8 @@ namespace SupermarketChatMod
                     }
                     else if (_isDraggingInputSel && Event.current.type == EventType.MouseDrag)
                     {
-                        _caretPos = GetCharIndexAtX(_input, Event.current.mousePosition.x - contentStartX);
+                        float localDragX = Event.current.mousePosition.x - contentStartX;
+                        _caretPos = GetCharIndexAtX(_input, localDragX);
                         Event.current.Use();
                     }
                     else if (_isDraggingInputSel && Event.current.type == EventType.MouseUp)
@@ -1657,9 +1972,9 @@ namespace SupermarketChatMod
             {
                 if (_isResizingWindow)
                 {
-                    Vector2 delta = mousePos - _resizeStartMouse;
-                    _windowRect.width = _resizeStartRect.width + delta.x;
-                    _windowRect.height = _resizeStartRect.height + delta.y;
+                    Vector2 d = mousePos - _resizeStartMouse;
+                    _windowRect.width = _resizeStartRect.width + d.x;
+                    _windowRect.height = _resizeStartRect.height + d.y;
                     ClampWindowToScreen();
                     Event.current.Use();
                 }
@@ -1671,15 +1986,13 @@ namespace SupermarketChatMod
                     Event.current.Use();
                 }
             }
-            else if (Event.current.type == EventType.MouseUp)
+            else if (Event.current.type == EventType.MouseUp &&
+                    (_isResizingWindow || _isDraggingWindow))
             {
-                if (_isResizingWindow || _isDraggingWindow)
-                {
-                    _isResizingWindow = false;
-                    _isDraggingWindow = false;
-                    SaveSettings();
-                    Event.current.Use();
-                }
+                _isResizingWindow = false;
+                _isDraggingWindow = false;
+                SaveSettings();
+                Event.current.Use();
             }
         }
 
@@ -1709,7 +2022,11 @@ namespace SupermarketChatMod
             }
             catch { }
 
-            try { GUIUtility.systemCopyBuffer = text; } catch { }
+            try
+            {
+                GUIUtility.systemCopyBuffer = text;
+            }
+            catch { }
         }
 
         private string GetClipboardText()
@@ -1724,11 +2041,11 @@ namespace SupermarketChatMod
                         IntPtr pointer = GlobalLock(handle);
                         if (pointer != IntPtr.Zero)
                         {
-                            string result = Marshal.PtrToStringUni(pointer);
+                            string res = Marshal.PtrToStringUni(pointer);
                             GlobalUnlock(handle);
                             CloseClipboard();
 
-                            return result ?? "";
+                            return res ?? "";
                         }
                     }
                     CloseClipboard();
